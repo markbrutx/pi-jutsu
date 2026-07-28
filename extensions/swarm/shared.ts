@@ -66,6 +66,8 @@ export function resolveSpawnThinkingLevel(
  * - workers: register the lead's worker_run tool and /workers command (one-shot leaf subagents).
  * - clones: register the shadow clone tools (summon/send/wait/status/dispel).
  * - cloneWorkers: additionally let clones call worker_run (deepest, costliest tier; needs clones).
+ * - workflows: register the workflow_start tool (/flow background multi-phase runs). Off keeps
+ *   the tool, its schema, and its prompt guidelines entirely out of the model's context.
  *
  * Model policy is intentionally absent. A spawn may name any exact model from the
  * registry; otherwise it inherits its caller's model.
@@ -74,12 +76,14 @@ export interface SwarmSettings {
 	workers: boolean;
 	clones: boolean;
 	cloneWorkers: boolean;
+	workflows: boolean;
 }
 
 export const SWARM_SETTINGS_DEFAULTS: SwarmSettings = {
 	workers: false,
 	clones: false,
 	cloneWorkers: false,
+	workflows: false,
 };
 const SWARM_SETTINGS_FILE = "swarm-settings.json";
 
@@ -95,6 +99,7 @@ export function parseSwarmSettings(raw: unknown): SwarmSettings {
 		workers: obj.workers === true || obj.swarm === true,
 		clones: obj.clones === true,
 		cloneWorkers: obj.cloneWorkers === true || obj.cloneSwarm === true,
+		workflows: obj.workflows === true,
 	};
 }
 

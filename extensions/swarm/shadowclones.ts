@@ -47,7 +47,18 @@ import {
 	truncateSingleLine,
 	type SwarmDisplayItem,
 } from "./shared.ts";
-import { createSwarmTool, type SwarmAgentProgress, type SwarmDetails, type SwarmStatus } from "./index.ts";
+import {
+	publishCloneService,
+	type CloneTaskOutcome,
+	type CloneTaskRequest,
+} from "./clone-service.ts";
+import {
+	createSwarmTool,
+	type FlowPhaseState,
+	type SwarmAgentProgress,
+	type SwarmDetails,
+	type SwarmStatus,
+} from "./index.ts";
 import {
 	clearWorkerRuns,
 	dispelWorkerRun,
@@ -62,10 +73,15 @@ export const CLONE_TOOL_NAMES = ["read", "write", "edit", "bash", "grep", "find"
 export function cloneToolNames(cloneWorkers: boolean): string[] {
 	return cloneWorkers ? [...CLONE_TOOL_NAMES] : CLONE_TOOL_NAMES.filter((name) => name !== "worker_run");
 }
-const MAX_CLONES = 8;
-// 24 = three full lead sessions at the per-session cap (3 x 8), so several leads
-// (e.g. parallel pSEO waves) can each run a full clone batch concurrently.
-const GLOBAL_MAX_CLONES = 24;
+// Generous safety ceilings only — the model decides the actual batch width per
+// task. These exist to stop runaway spawn loops, not to constrain deliberate
+// wide fan-outs; mind provider rate limits and cost when going wide.
+const MAX_CLONES = 64;
+// Workflow-owned clones get a higher per-session ceiling: /flow phases bound their
+// own parallelism (per-phase concurrency), and wide sweeps on cheap models are the
+// point of running a workflow on clones.
+const SERVICE_MAX_CLONES = 128;
+const GLOBAL_MAX_CLONES = 256;
 const WIDGET_THROTTLE_MS = 150;
 const SHADOWCLONE_REPORT_TYPE = "shadowclone-report";
 const TRANSCRIPT_MAX_ENTRIES = 300;
@@ -141,6 +157,31 @@ function workerPhaseIcon(theme: Theme, phase: string, spinnerGlyph: string): str
 	if (phase === "failed") return theme.fg("error", "✗");
 	if (phase === "done") return theme.fg("success", "✔");
 	return theme.fg("warning", spinnerGlyph);
+}
+
+/** Workflow phase glyph: the plan is visible from launch, so every state has a face. */
+function flowPhaseIcon(theme: Theme, state: FlowPhaseState, spinnerGlyph: string): string {
+	if (state === "running") return theme.fg("warning", spinnerGlyph);
+	if (state === "done") return theme.fg("success", "✔");
+	if (state === "failed") return theme.fg("error", "✗");
+	if (state === "skipped") return theme.fg("muted", "–");
+	return theme.fg("dim", "○");
+}
+
+/** "ok+failed/total" progress cell for a flow phase; fan-out caps read as ≤N until materialized. */
+function flowPhaseCounts(phase: { ok: number; failed: number; total: number; estimate?: boolean }): string {
+	return `${phase.ok + phase.failed}/${phase.estimate ? `≤${phase.total}` : phase.total}`;
+}
+
+/** Strip the "2. Phase — " prefix from a flow agent title when the phase row already gives context. */
+function bareFlowAgentTitle(title: string): string {
+	return title.replace(/^\d+\.\s+[^—]+—\s+/, "");
+}
+
+function formatDurationShort(startedAt: number, endedAt?: number): string {
+	const seconds = Math.max(0, Math.round(((endedAt ?? Date.now()) - startedAt) / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 /** Per-agent status bits shared by sidebar worker rows and the worker panes. */
@@ -396,7 +437,8 @@ const SummonParamsSchema = Type.Object({
 	clones: Type.Array(SummonCloneSchema, {
 		minItems: 1,
 		maxItems: MAX_CLONES,
-		description: "Clones to summon in this single call. Summon all clones for a request in ONE call.",
+		description:
+			"Clones to summon in this single call. Summon all clones for a request in ONE call. Scale the batch to the task yourself — the only hard cap is a generous runaway-safety ceiling; mind provider rate limits and cost when going wide.",
 	}),
 });
 
@@ -456,6 +498,12 @@ interface CloneSpec {
 	thinkingLevel: ReturnType<ExtensionAPI["getThinkingLevel"]>;
 	/** Saved /acc profile to pin as this clone's account; undefined inherits the lead's. */
 	account?: string;
+	/** Tool names for the clone session; undefined = the full clone toolset. */
+	tools?: string[];
+	/** Workflow-owned clone: completion settles this instead of reporting to the lead. */
+	settle?: (outcome: CloneTaskOutcome) => void;
+	/** Activity observer for workflow progress forwarding; called on every log entry. */
+	observer?: (clone: ShadowClone) => void;
 }
 
 interface SummonInfo extends Omit<CloneSpec, "model" | "thinkingLevel"> {
@@ -514,6 +562,10 @@ interface ShadowClone {
 	lingerTimer?: ReturnType<typeof setTimeout>;
 	/** Wave (summon batch) this clone belongs to, when the batch had 2+ clones. */
 	waveId?: number;
+	/** Workflow-owned clone: completion settles this instead of reporting to the lead. */
+	settle?: (outcome: CloneTaskOutcome) => void;
+	/** Activity observer for workflow progress forwarding; called on every log entry. */
+	observer?: (clone: ShadowClone) => void;
 }
 
 /** Touched files relative to the clone's cwd, capped at `max` with a `+N more` tail. */
@@ -687,13 +739,14 @@ interface CloneDashboardOptions {
 }
 
 /**
- * A dashboard row: an interactive clone, a worker-run header, or one worker
- * agent inside a run (agentIndex set). Multi-agent runs get one selectable row
- * per agent, so each worker/council member can be watched individually.
+ * A dashboard row: an interactive clone, a worker-run header, a workflow phase
+ * (phaseIndex set), or one agent inside a run (agentIndex set). Multi-agent
+ * runs get one selectable row per agent; workflow runs get one row per PHASE
+ * (the whole plan is visible from launch) with agents expandable underneath.
  */
 type DashItem =
 	| { kind: "clone"; clone: ShadowClone }
-	| { kind: "worker"; run: WorkerRunRecord; agentIndex?: number };
+	| { kind: "worker"; run: WorkerRunRecord; agentIndex?: number; phaseIndex?: number };
 
 export class CloneDashboard {
 	private readonly options: CloneDashboardOptions;
@@ -732,13 +785,26 @@ export class CloneDashboard {
 		this.options.requestRender();
 	}
 
+	/** Expanded workflow phases, keyed "runId:phaseIndex". */
+	private readonly expandedPhases = new Set<string>();
+
 	private items(): DashItem[] {
 		const items: DashItem[] = this.options.getClones().map((clone) => ({ kind: "clone" as const, clone }));
 		for (const run of this.options.getWorkerRuns()) {
 			items.push({ kind: "worker", run });
-			// One row per agent so each worker is individually selectable; a
-			// single-agent run needs no sub-rows (the header pane already shows it).
-			if (run.details.agents.length > 1) {
+			const flow = run.details.flow;
+			if (flow) {
+				// Workflow: one row per phase from launch; Enter expands a phase into its agents.
+				for (let p = 0; p < flow.phases.length; p++) {
+					items.push({ kind: "worker", run, phaseIndex: p });
+					if (!this.expandedPhases.has(`${run.id}:${p}`)) continue;
+					for (const agent of run.details.agents) {
+						if (agent.phaseIndex === p) items.push({ kind: "worker", run, agentIndex: agent.index });
+					}
+				}
+			} else if (run.details.agents.length > 1) {
+				// One row per agent so each worker is individually selectable; a
+				// single-agent run needs no sub-rows (the header pane already shows it).
 				for (let i = 0; i < run.details.agents.length; i++) {
 					items.push({ kind: "worker", run, agentIndex: i });
 				}
@@ -818,9 +884,17 @@ export class CloneDashboard {
 			const clone = this.selectedClone();
 			if (clone) this.options.pause(clone);
 		} else if (matchesKey(data, Key.enter)) {
-			// First Enter focuses the pane; a second Enter (now in pane focus) opens the steer input.
+			// First Enter focuses the pane; a second Enter (now in pane focus) opens the steer
+			// input. Workflow phase rows are a tree instead: Enter toggles their agent rows.
+			const entered = this.selectedItem();
 			if (!this.paneFocus) {
-				if (this.selectedItem()) this.paneFocus = true;
+				if (entered?.kind === "worker" && entered.phaseIndex !== undefined && entered.agentIndex === undefined) {
+					const key = `${entered.run.id}:${entered.phaseIndex}`;
+					if (this.expandedPhases.has(key)) this.expandedPhases.delete(key);
+					else this.expandedPhases.add(key);
+				} else if (entered) {
+					this.paneFocus = true;
+				}
 			} else if (this.selectedClone()) {
 				this.mode = "input";
 				this.input.focused = this._focused;
@@ -836,7 +910,17 @@ export class CloneDashboard {
 					}
 				});
 			} else if (item?.kind === "worker") {
-				this.options.dispelWorker(item.run, item.agentIndex);
+				if (item.phaseIndex !== undefined && item.agentIndex === undefined) {
+					// Cancel every active agent of this workflow phase.
+					for (const agent of item.run.details.agents) {
+						if (agent.phaseIndex !== item.phaseIndex) continue;
+						if (agent.status === "pending" || agent.status === "running") {
+							this.options.dispelWorker(item.run, agent.index);
+						}
+					}
+				} else {
+					this.options.dispelWorker(item.run, item.agentIndex);
+				}
 				if (this.options.getClones().length === 0 && this.options.getWorkerRuns().length === 0) {
 					this.options.done();
 				}
@@ -873,10 +957,12 @@ export class CloneDashboard {
 		const rightWidth = Math.max(1, width - leftWidth - 1);
 
 		// Footer first, so the body knows how many rows remain.
+		const isPhaseRow = item?.kind === "worker" && item.phaseIndex !== undefined && item.agentIndex === undefined;
 		const workerAction = (() => {
 			if (item?.kind !== "worker") return "";
 			const runActive = item.run.details.phase === "preparing" || item.run.details.phase === "executing";
 			if (!runActive) return "d dismiss run";
+			if (isPhaseRow) return "d cancel phase";
 			const agent = item.agentIndex === undefined ? undefined : item.run.details.agents[item.agentIndex];
 			return agent?.status === "pending" || agent?.status === "running" ? "d cancel worker" : "d cancel run";
 		})();
@@ -895,8 +981,9 @@ export class CloneDashboard {
 					: " ↑↓ scroll · ↵ steer · ← back · a abort · p pause · d dispel · t thinking · esc back";
 			footer.push(padToWidth(theme.fg("dim", hint), width));
 		} else {
-			const hint =
-				item?.kind === "worker"
+			const hint = isPhaseRow
+				? ` ↑↓ agent · ↵ expand/collapse · → pane · 1-9 jump · ${workerAction} · esc close`
+				: item?.kind === "worker"
 					? ` ↑↓ agent · →/↵ open pane · 1-9 jump · ${workerAction} · esc close`
 					: " ↑↓ agent · →/↵ scroll pane · 1-9 jump · a abort · p pause · d dispel · t thinking · esc close";
 			footer.push(padToWidth(theme.fg("dim", hint), width));
@@ -906,8 +993,10 @@ export class CloneDashboard {
 
 		// Left pane: title + one row per agent (clone or worker run); selected row highlighted.
 		const cloneCount = this.options.getClones().length;
-		const workerCount = this.options.getWorkerRuns().length;
-		const counts = `${cloneCount}c ${workerCount}w`;
+		const allRuns = this.options.getWorkerRuns();
+		const flowCount = allRuns.filter((r) => r.details.flow).length;
+		const workerCount = allRuns.length - flowCount;
+		const counts = `${cloneCount}c ${workerCount}w${flowCount > 0 ? ` ${flowCount}f` : ""}`;
 		const leftCells: string[] = [];
 		leftCells.push(
 			padToWidth(` ${theme.fg("accent", theme.bold("Agents"))}${theme.fg("dim", `  ${counts}`)}`, leftWidth),
@@ -937,26 +1026,52 @@ export class CloneDashboard {
 					if (spare >= 5) left += ` ${theme.fg("dim", truncateSingleLine(c.worktreeLabel, Math.min(14, spare)))}`;
 				}
 				row = composeRow(left, theme.fg("dim", age), leftWidth);
-			} else if (it.agentIndex === undefined) {
+			} else if (it.agentIndex === undefined && it.phaseIndex === undefined) {
 				const r = it.run;
+				const isFlow = !!r.details.flow;
 				const { total, done, failed } = workerCounts(r);
 				const icon = workerPhaseIcon(theme, r.details.phase, spinnerGlyph);
 				const counts = `${done + failed}/${total} `;
 				// Same layout rules as clone rows: the title owns the left segment and only the
 				// small counter claims the right, so narrow panes trim the title, not the meta.
 				const room = leftWidth - 4 - visibleWidth(counts) - 2;
+				// Flows are their own tier: ❖ accent glyph, phase rows underneath.
+				const glyph = isFlow ? theme.fg("accent", "❖") : "⚙";
 				const name = theme.fg(
 					selected ? "accent" : "muted",
-					theme.bold(`⚙ ${truncateSingleLine(r.title, Math.max(4, room))}`),
+					theme.bold(truncateSingleLine(r.title, Math.max(4, room))),
 				);
-				row = composeRow(` ${icon} ${name}`, theme.fg(failed > 0 ? "error" : "dim", counts), leftWidth);
+				row = composeRow(` ${icon} ${glyph} ${name}`, theme.fg(failed > 0 ? "error" : "dim", counts), leftWidth);
+			} else if (it.agentIndex === undefined) {
+				// Workflow phase row: the whole plan is listed from launch.
+				const flowPhase = it.run.details.flow?.phases[it.phaseIndex ?? 0];
+				const expanded = this.expandedPhases.has(`${it.run.id}:${it.phaseIndex}`);
+				const glyph = flowPhaseIcon(theme, flowPhase?.state ?? "pending", spinnerGlyph);
+				const phaseCounts = flowPhase ? `${flowPhaseCounts(flowPhase)} ` : "";
+				const marker = theme.fg("dim", expanded ? "▾" : "▸");
+				const room = leftWidth - 8 - visibleWidth(phaseCounts);
+				const name = theme.fg(
+					selected ? "accent" : flowPhase?.state === "running" ? "text" : "muted",
+					`${(it.phaseIndex ?? 0) + 1} ${truncateSingleLine(flowPhase?.title ?? "phase", Math.max(4, room))}`,
+				);
+				row = composeRow(
+					`   ${glyph} ${marker} ${name}`,
+					theme.fg(flowPhase && flowPhase.failed > 0 ? "error" : "dim", phaseCounts),
+					leftWidth,
+				);
 			} else {
-				// Indented member row under its run header.
+				// Indented member row under its run header (or phase row for flows).
 				const agent = it.run.details.agents[it.agentIndex];
 				const icon = agentStatusIcon(theme, agent?.status ?? "pending", spinnerGlyph);
-				const title = agent?.title ?? `worker ${it.agentIndex + 1}`;
-				const name = theme.fg(selected ? "accent" : "muted", truncateSingleLine(title, Math.max(4, leftWidth - 7)));
-				row = padToWidth(`   ${icon} ${name}`, leftWidth);
+				const inFlow = agent?.phaseIndex !== undefined && !!it.run.details.flow;
+				const rawTitle = agent?.title ?? `worker ${it.agentIndex + 1}`;
+				const title = inFlow ? bareFlowAgentTitle(rawTitle) : rawTitle;
+				const pad = inFlow ? "      " : "   ";
+				const name = theme.fg(
+					selected ? "accent" : "muted",
+					truncateSingleLine(title, Math.max(4, leftWidth - (inFlow ? 10 : 7))),
+				);
+				row = padToWidth(`${pad}${icon} ${name}`, leftWidth);
 			}
 			// The active highlight lives on the sidebar in list focus, and moves to the pane header in pane focus.
 			leftCells.push(selected && !this.paneFocus ? theme.bg("selectedBg", row) : row);
@@ -1036,6 +1151,28 @@ export class CloneDashboard {
 				wrapped = agent ? this.renderWorkerAgent(agent, Math.max(10, rightWidth - 2)) : [];
 				this.wrapCache = { key: cacheKey, lines: wrapped };
 			}
+		} else if (item?.kind === "worker" && item.phaseIndex !== undefined) {
+			// One workflow phase: CC-style middle pane — its agents with status, model, time.
+			const r = item.run;
+			const flow = r.details.flow;
+			const flowPhase = flow?.phases[item.phaseIndex];
+			const state = flowPhase?.state ?? "pending";
+			const tone = state === "done" ? "success" : state === "failed" ? "error" : state === "running" ? "warning" : "muted";
+			pushRight(
+				` ${focusMark}${theme.fg("accent", theme.bold(truncateSingleLine(`${item.phaseIndex + 1}. ${flowPhase?.title ?? "phase"}`, Math.max(6, rightWidth - 28))))} ${theme.fg("dim", `· phase ${item.phaseIndex + 1}/${flow?.phases.length ?? 0} · ❖ ${truncateSingleLine(flow?.name ?? "flow", 24)}`)}`,
+			);
+			const executorNote = flowPhase?.executor === "clones" ? " · ⊛ clones" : "";
+			pushRight(
+				` ${flowPhaseIcon(theme, state, spinnerGlyph)} ${theme.fg(tone, state)} ${theme.fg("muted", `· ${flowPhase ? flowPhaseCounts(flowPhase) : "0/0"} agents${executorNote} · ⏱ ${formatAgeShort(r.startedAt)}`)}`,
+			);
+			ruleRowIndex = rightCells.length;
+			pushRight(rightRule);
+			const cacheKey = `worker:${r.id}:phase${item.phaseIndex}:${rightWidth}:${r.version}`;
+			if (this.wrapCache?.key === cacheKey) wrapped = this.wrapCache.lines;
+			else {
+				wrapped = this.renderFlowPhase(r, item.phaseIndex, Math.max(10, rightWidth - 2));
+				this.wrapCache = { key: cacheKey, lines: wrapped };
+			}
 		} else if (item?.kind === "worker") {
 			const r = item.run;
 			const { total, done, running, failed } = workerCounts(r);
@@ -1051,10 +1188,23 @@ export class CloneDashboard {
 			if (running > 0) parts.push(`${running} running`);
 			if (failed > 0) parts.push(`${failed} failed`);
 			const origin = r.origin === "lead" ? "lead" : `@${r.origin}`;
-			pushRight(` ${focusMark}${theme.fg("accent", theme.bold(`⚙ ${truncateSingleLine(r.title, Math.max(6, rightWidth - 18))}`))} ${theme.fg("dim", "· worker run")}`);
+			const isFlow = !!r.details.flow;
+			pushRight(
+				` ${focusMark}${theme.fg("accent", theme.bold(`${isFlow ? "❖" : "⚙"} ${truncateSingleLine(r.title, Math.max(6, rightWidth - 18))}`))} ${theme.fg("dim", isFlow ? "· workflow run" : "· worker run")}`,
+			);
 			pushRight(
 				` ${workerPhaseIcon(theme, r.details.phase, spinnerGlyph)} ${theme.fg(phaseColor, r.details.phase)} ${bar} ${theme.fg("muted", `${parts.join(" · ")} · ⏱ ${formatAgeShort(r.startedAt)} · by ${origin}`)}`,
 			);
+			if (r.details.flow) {
+				// The whole plan on one line: every phase with its state glyph and progress.
+				const phasesLine = r.details.flow.phases
+					.map(
+						(p, i) =>
+							`${flowPhaseIcon(theme, p.state, spinnerGlyph)} ${theme.fg(p.state === "running" ? "text" : "muted", `${i + 1} ${truncateSingleLine(p.title, 16)}`)} ${theme.fg("dim", flowPhaseCounts(p))}`,
+					)
+					.join(theme.fg("borderMuted", " → "));
+				pushRight(` ${theme.fg("muted", "plan")}  ${phasesLine}`);
+			}
 			if (r.details.model) {
 				const thinking = r.details.thinking ? theme.fg("dim", ` · thinking ${r.details.thinking}`) : "";
 				const accPart = r.details.account ? theme.fg("dim", " · acc ") + theme.fg("accent", r.details.account) : "";
@@ -1083,7 +1233,7 @@ export class CloneDashboard {
 		const itemKey = item
 			? item.kind === "clone"
 				? `c:${item.clone.name}`
-				: `w:${item.run.id}:${item.agentIndex ?? "run"}`
+				: `w:${item.run.id}:${item.agentIndex ?? (item.phaseIndex !== undefined ? `p${item.phaseIndex}` : "run")}`
 			: "";
 		if (itemKey !== this.followItemKey) this.followItemKey = itemKey;
 		else if (this.scrollOffset > 0) this.scrollOffset = Math.max(0, this.scrollOffset + (wrapped.length - this.lastWrappedLen));
@@ -1193,6 +1343,36 @@ export class CloneDashboard {
 			lines.push(...wrap(theme.fg("dim", "(no report returned)")));
 		}
 		if (lines.length === 0) lines.push(theme.fg("dim", "no activity yet"));
+		return lines;
+	}
+
+	/**
+	 * One workflow phase's agent list (the CC-style middle pane): status glyph,
+	 * bare task title, model, wall time; live agents show their current activity.
+	 * Icons are static because these lines are cached per run version.
+	 */
+	private renderFlowPhase(run: WorkerRunRecord, phaseIndex: number, width: number): string[] {
+		const theme = this.options.theme;
+		const wrap = (raw: string): string[] => (visibleWidth(raw) <= width ? [raw] : wrapTextWithAnsi(raw, width));
+		const agents = run.details.agents.filter((agent) => agent.phaseIndex === phaseIndex);
+		if (agents.length === 0) {
+			const state = run.details.flow?.phases[phaseIndex]?.state;
+			return [theme.fg("dim", state === "skipped" ? "skipped — the run ended before this phase" : "not started yet")];
+		}
+		const lines: string[] = [];
+		for (const agent of agents) {
+			const { icon, tone } = agentStatusBits(agent.status);
+			const duration = agent.startedAt ? formatDurationShort(agent.startedAt, agent.endedAt) : "";
+			const meta = [agent.model, duration].filter(Boolean).join(" · ");
+			const title = truncateSingleLine(bareFlowAgentTitle(agent.title), Math.max(6, width - visibleWidth(meta) - 6));
+			lines.push(composeRow(`${theme.fg(tone, icon)} ${theme.fg("text", title)}`, theme.fg("dim", meta), width));
+			if (agent.status === "running" && agent.lastActivity) {
+				lines.push(...wrap(theme.fg("dim", `   ${truncateSingleLine(agent.lastActivity, Math.max(10, width - 4))}`)));
+			}
+			if (agent.status === "failed" && agent.errorMessage) {
+				lines.push(...wrap(theme.fg("error", `   ${truncateSingleLine(agent.errorMessage, 200)}`)));
+			}
+		}
 		return lines;
 	}
 
@@ -1652,11 +1832,26 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 					),
 			];
 		}
-		if (runs.length > 0) {
-			const active = runs.filter((r) => r.details.phase === "preparing" || r.details.phase === "executing").length;
+		const flowRuns = runs.filter((r) => r.details.flow);
+		const workerRuns = runs.filter((r) => !r.details.flow);
+		if (workerRuns.length > 0) {
+			const active = workerRuns.filter((r) => r.details.phase === "preparing" || r.details.phase === "executing").length;
 			parts.push(
-				theme.fg("toolTitle", `⚙ ${runs.length} worker${runs.length === 1 ? "" : "s"}${active > 0 ? ` (${active} running)` : ""}`),
+				theme.fg("toolTitle", `⚙ ${workerRuns.length} worker${workerRuns.length === 1 ? "" : "s"}${active > 0 ? ` (${active} running)` : ""}`),
 			);
+		}
+		// Workflows are their own tier above workers: ❖, with live phase position.
+		for (const run of flowRuns) {
+			const flow = run.details.flow;
+			if (!flow) continue;
+			const runningIndex = flow.phases.findIndex((p) => p.state === "running");
+			const settled = flow.phases.filter((p) => p.state === "done" || p.state === "failed" || p.state === "skipped").length;
+			const position =
+				runningIndex >= 0
+					? `${flow.phases[runningIndex]?.title ?? "?"} ${runningIndex + 1}/${flow.phases.length}`
+					: `${settled}/${flow.phases.length} phases`;
+			const tone = run.details.phase === "failed" ? "error" : run.details.phase === "done" ? "success" : "accent";
+			parts.push(theme.fg(tone, `❖ ${truncateSingleLine(flow.name, 24)} · ${position}`));
 		}
 		// Make it explicit the chat stays usable while agents run — no blocking wait needed.
 		if (anyWorking) parts.push(theme.fg("dim", "keep chatting — they report back"));
@@ -1696,6 +1891,16 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			clone.transcript.splice(0, clone.transcript.length - TRANSCRIPT_MAX_ENTRIES);
 		}
 		clone.transcriptVersion++;
+		clone.observer?.(clone);
+	};
+
+	/** One-shot: fire a workflow-owned clone's settle callback exactly once. */
+	const settleWorkflowClone = (clone: ShadowClone, outcome: CloneTaskOutcome): boolean => {
+		const settle = clone.settle;
+		if (!settle) return false;
+		clone.settle = undefined;
+		settle(outcome);
+		return true;
 	};
 
 	// In-progress wait_for calls, keyed by clone name: a steering message wakes them
@@ -2046,6 +2251,20 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 				]
 					.filter(Boolean)
 					.join("\n\n");
+				if (clone.settle) {
+					// Workflow-owned clone: the report belongs to the workflow run, not the
+					// lead's transcript. Settle the awaiting task and dispel immediately.
+					log(clone, "status", "status: workflow task completed — dispelling");
+					settleWorkflowClone(clone, {
+						name: clone.name,
+						output: reportBody,
+						failed: false,
+						stopReason: "stop",
+						logPath: clone.logPath,
+					});
+					void dispelClone(clone);
+					return;
+				}
 				if (!clone.keep) {
 					log(clone, "status", `status: completed (one-shot) — lingering ${LINGER_MINUTES}m for follow-ups`);
 					deliverReport(
@@ -2131,6 +2350,22 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 	 * FIRST hit — no retry, no fallback model — since only time or another account fixes them.
 	 */
 	const pauseClone = (clone: ShadowClone, reason: string, cause: "failure" | "rate-limit" = "failure"): void => {
+		// A workflow-owned clone has no lead to rephrase it: terminal failures settle the
+		// awaiting task instead of parking. Rate limits still pause with the session intact
+		// (the lead is urgently told and can switch the account); the workflow keeps waiting.
+		if (clone.settle && cause === "failure") {
+			log(clone, "status", `status: workflow task failed (${reason})`);
+			settleWorkflowClone(clone, {
+				name: clone.name,
+				output: clone.lastOutput,
+				failed: true,
+				stopReason: STOP_REASON_ERROR,
+				errorMessage: reason,
+				logPath: clone.logPath,
+			});
+			void dispelClone(clone);
+			return;
+		}
 		const rateLimited = cause === "rate-limit";
 		clone.status = rateLimited ? "paused" : "failed";
 		clone.pendingQuestion = false;
@@ -2180,6 +2415,16 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			clearTimeout(clone.lingerTimer);
 			clone.lingerTimer = undefined;
 		}
+		// A dispel (user, lead, or shutdown) of a workflow-owned clone must not leave
+		// the workflow task hanging; no-op when the clone already settled normally.
+		settleWorkflowClone(clone, {
+			name: clone.name,
+			output: clone.lastOutput,
+			failed: true,
+			stopReason: "aborted",
+			errorMessage: "Clone dispelled before completing its workflow task.",
+			logPath: clone.logPath,
+		});
 		markSettled(clone, "dispelled");
 		clones.delete(clone.name);
 		clone.unsubscribe();
@@ -2249,6 +2494,7 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 		waveId: number | undefined,
 	): Promise<SummonInfo> => {
 		const { name, task, keep, persona, cwd: cloneCwd, worktreeLabel, thinkingLevel } = spec;
+		const sessionTools = spec.tools ?? cloneToolNames(cloneWorkers);
 		mkdirSync(logDir, { recursive: true });
 		const logPath = path.join(logDir, `${name}.log`);
 		const resourceLoader = await getLoader(ctx.cwd);
@@ -2277,7 +2523,7 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			model: currentCloneModel,
 			modelRegistry: cloneRegistry,
 			thinkingLevel,
-			tools: cloneToolNames(cloneWorkers),
+			tools: sessionTools,
 			customTools: [
 				createReportTool(name),
 				createWaitForTool((onInterrupt) => {
@@ -2335,6 +2581,8 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			lastTotalTokens: 0,
 			retriedInstruction: false,
 			waveId,
+			settle: spec.settle,
+			observer: spec.observer,
 		};
 		clone.unsubscribe = session.subscribe((event) => {
 			if (event.type === "thinking_level_changed") {
@@ -2425,6 +2673,90 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			account,
 		};
 	};
+
+	/**
+	 * Programmatic clone execution for workflows: summon a one-shot clone for the
+	 * task and resolve with its final report. The clone is a normal dashboard
+	 * citizen (watchable, steerable, can ask the lead via report_to_lead); its
+	 * completion settles the returned promise instead of reporting to the lead.
+	 */
+	const runCloneTask = async (request: CloneTaskRequest): Promise<CloneTaskOutcome> => {
+		// Lingering one-shots already delivered their reports; flush them so finished
+		// clones never consume workflow capacity.
+		const lingering = [...clones.values()].filter((clone) => clone.lingerTimer);
+		await Promise.all(lingering.map((clone) => dispelClone(clone)));
+		// Workflows get a higher ceiling than lead summons: their phases already bound
+		// parallelism, and wide sweeps on cheap models are exactly what /flow is for.
+		if (clones.size + reservedNames.size + 1 > SERVICE_MAX_CLONES) {
+			throw new Error(
+				`Clone limit reached (max ${SERVICE_MAX_CLONES} per session); the workflow task cannot summon a clone right now.`,
+			);
+		}
+		if (listGlobalClones().length + 1 > GLOBAL_MAX_CLONES) {
+			throw new Error(
+				`Machine-wide clone limit reached (max ${GLOBAL_MAX_CLONES} across all sessions); the workflow task cannot summon a clone right now.`,
+			);
+		}
+		if (request.signal?.aborted) throw new Error("Workflow task aborted before its clone was summoned.");
+		const name = resolveName(undefined);
+		reservedNames.add(name);
+		usedNames.add(name);
+		try {
+			let cleanup = () => {};
+			try {
+				return await new Promise<CloneTaskOutcome>((resolve, reject) => {
+					const spec: CloneSpec = {
+						name,
+						task: request.task,
+						keep: false,
+						cwd: request.cwd,
+						worktreeLabel: gitBranchAt(request.cwd),
+						model: request.model,
+						thinkingLevel: request.thinkingLevel,
+						tools: request.tools,
+						settle: resolve,
+						observer: (clone) =>
+							request.onProgress?.({
+								lastActivity: `@${clone.name}: ${truncateSingleLine(clone.lastActivity, 200)}`,
+								output: clone.lastOutput,
+								model: formatModelSpec(clone.model),
+								account: clone.account,
+							}),
+					};
+					const ctxLike = {
+						cwd: request.cwd,
+						model: request.model,
+						modelRegistry: request.modelRegistry,
+					} as ExtensionContext;
+					const siblings = [...clones.values()].map((c) => ({ name: c.name, task: c.task }));
+					summonWithName(spec, ctxLike, siblings, undefined).then((info) => {
+						request.onProgress?.({
+							lastActivity: `@${info.name} summoned (shadow clone)`,
+							model: info.modelSpec,
+							account: info.account,
+						});
+						const clone = clones.get(name);
+						if (!clone || !request.signal) return;
+						const onAbort = () => {
+							const live = clones.get(name);
+							if (live) void dispelClone(live); // dispel settles the promise as aborted
+						};
+						if (request.signal.aborted) {
+							onAbort();
+							return;
+						}
+						request.signal.addEventListener("abort", onAbort, { once: true });
+						cleanup = () => request.signal?.removeEventListener("abort", onAbort);
+					}, reject);
+				});
+			} finally {
+				cleanup();
+			}
+		} finally {
+			reservedNames.delete(name);
+		}
+	};
+	publishCloneService({ runTask: runCloneTask });
 
 	pi.registerTool<typeof SummonParamsSchema, SummonDetails>({
 		name: "shadowclone_summon",
@@ -3058,6 +3390,7 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
+		publishCloneService(undefined);
 		unsubscribeWorkerRuns();
 		if (spinnerTimer) {
 			clearInterval(spinnerTimer);

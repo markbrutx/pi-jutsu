@@ -47,7 +47,8 @@ export const SWARM_COMMAND_DESCRIPTION =
 	"Decompose a request into independent subtasks and run them in parallel via subagents.";
 
 export const SWARM_TOOL_NAMES = ["read", "write", "edit", "bash", "grep", "find", "ls"] as const;
-const MAX_TASKS = 10;
+// Generous safety ceiling only — scale the fan-out to the task; mind rate limits and cost.
+const MAX_TASKS = 64;
 export const DEFAULT_WORKER_RUN_TIMEOUT_SECONDS = 60 * 60;
 const COLLAPSED_ITEM_COUNT = 3;
 const PROGRESS_EMIT_THROTTLE_MS = 100;
@@ -139,6 +140,33 @@ export interface SwarmAgentProgress {
 	exitCode?: number;
 	stopReason?: string;
 	errorMessage?: string;
+	/** Workflow runs: index of the phase this agent belongs to. */
+	phaseIndex?: number;
+	/** Wall-clock bounds, when the publisher tracks them (workflow runs do). */
+	startedAt?: number;
+	endedAt?: number;
+}
+
+export type FlowPhaseState = "pending" | "running" | "done" | "failed" | "skipped";
+
+/** One phase of a /flow run, for the dashboard's upfront plan view. */
+export interface FlowPhaseInfo {
+	title: string;
+	state: FlowPhaseState;
+	ok: number;
+	failed: number;
+	/** Planned task total; fan-out phases carry their cap until materialized. */
+	total: number;
+	/** True while `total` is a fan-out cap, not the materialized item count. */
+	estimate?: boolean;
+	/** "workers" or "clones". */
+	executor?: string;
+}
+
+/** Set by /flow runs so the dashboard can render the whole phase plan from launch. */
+export interface FlowRunInfo {
+	name: string;
+	phases: FlowPhaseInfo[];
 }
 
 export interface SwarmDetails {
@@ -153,6 +181,8 @@ export interface SwarmDetails {
 	thinking?: ReturnType<ExtensionAPI["getThinkingLevel"]>;
 	/** /acc account profile the run's provider auth resolved to at start, when known. */
 	account?: string;
+	/** Present on /flow runs: the phase plan and its live per-phase progress. */
+	flow?: FlowRunInfo;
 }
 
 export interface SwarmAgentResult {
@@ -895,7 +925,7 @@ export function createSwarmTool(getRuntime: () => SwarmRuntime, getOrigin?: () =
 		name: "worker_run",
 		label: "Worker Run",
 		description:
-			"Run 1-10 independent subtasks in parallel as isolated one-shot worker subagents. Each has its own fresh session and full coding tools but CANNOT report back, be steered, or itself spawn workers/clones. This call BLOCKS your turn until every worker finishes. Context overflow recovery is bounded: compact/retry, then one fresh-session restart; a failed leaf returns diagnostics instead of blocking forever. The whole run has a 60-minute default hard timeout (configurable up to 2 hours). Active workers can be cancelled from the agents dashboard.",
+			`Run 1-${MAX_TASKS} independent subtasks in parallel as isolated one-shot worker subagents (scale the fan-out to the task; the cap is a runaway-safety ceiling, not a target — mind rate limits and cost). Each has its own fresh session and full coding tools but CANNOT report back, be steered, or itself spawn workers/clones. This call BLOCKS your turn until every worker finishes. Context overflow recovery is bounded: compact/retry, then one fresh-session restart; a failed leaf returns diagnostics instead of blocking forever. The whole run has a 60-minute default hard timeout (configurable up to 2 hours). Active workers can be cancelled from the agents dashboard.`,
 		parameters: SwarmRunParamsSchema,
 		async execute(_toolCallId, params: SwarmRunParams, signal, onUpdate) {
 			const runtime = getRuntime();
@@ -1002,6 +1032,13 @@ function registerSwarmSettingsCommand(pi: ExtensionAPI): void {
 						currentValue: toOnOff(settings.cloneWorkers),
 						values: ["off", "on"],
 					},
+					{
+						id: "workflows",
+						label: "Workflows",
+						description: "Lead can launch background multi-phase workflows (workflow_start tool, /flow). Off keeps the tool out of the model's context entirely.",
+						currentValue: toOnOff(settings.workflows),
+						values: ["off", "on"],
+					},
 				];
 				const container = new Container();
 				container.addChild(new Text(theme.fg("accent", theme.bold("Agent settings (clones & workers)")), 0, 0));
@@ -1015,6 +1052,7 @@ function registerSwarmSettingsCommand(pi: ExtensionAPI): void {
 						if (id === "workers") settings.workers = on;
 						else if (id === "clones") settings.clones = on;
 						else if (id === "cloneWorkers") settings.cloneWorkers = on;
+						else if (id === "workflows") settings.workflows = on;
 						writeSwarmSettings(settings);
 						ctx.ui.setStatus("swarm-settings", describe(id, on));
 						tui.requestRender();
@@ -1049,7 +1087,7 @@ export default function swarmExtension(pi: ExtensionAPI) {
 	pi.registerTool<typeof SwarmRunParamsSchema, SwarmDetails>({
 		name: "worker_run",
 		label: "Worker Run",
-		description: `Run 1-10 independent subtasks in parallel as isolated one-shot worker subagents. Each has its own session and full coding tools and returns a final report; workers cannot be steered or answer mid-run${settings.clones ? " (watch, inspect, or cancel them in the agents dashboard / \u2325K)" : ""}. This call BLOCKS your turn until every worker finishes. Context overflow recovery is bounded: compact/retry, then one fresh-session restart; a failed leaf returns diagnostics instead of blocking forever. The whole run has a 60-minute default hard timeout (configurable up to 2 hours).`,
+		description: `Run 1-${MAX_TASKS} independent subtasks in parallel as isolated one-shot worker subagents (scale the fan-out to the task; the cap is a runaway-safety ceiling, not a target — mind rate limits and cost). Each has its own session and full coding tools and returns a final report; workers cannot be steered or answer mid-run${settings.clones ? " (watch, inspect, or cancel them in the agents dashboard / \u2325K)" : ""}. This call BLOCKS your turn until every worker finishes. Context overflow recovery is bounded: compact/retry, then one fresh-session restart; a failed leaf returns diagnostics instead of blocking forever. The whole run has a 60-minute default hard timeout (configurable up to 2 hours).`,
 		promptSnippet:
 			"Spawn parallel one-shot worker subagents for independent subtasks; each returns a concise final report. Blocks your turn until all workers finish.",
 		promptGuidelines: [
