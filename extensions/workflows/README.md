@@ -90,3 +90,6 @@ Clone the repo (workflows must sit next to swarm), then register both in
 ```
 
 Then enable Workflows in `/agents-settings`.
+
+Like swarm, requires a `pif` fork build from after the v0.82.1 upstream
+sync (per-subagent model runtimes over isolated credential views).

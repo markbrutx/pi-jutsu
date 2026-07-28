@@ -505,7 +505,7 @@ export async function runSubagent(
 						cwd: runtime.cwd,
 						agentDir: getAgentDir(),
 						model: activeModel,
-						modelRegistry: runtime.modelRegistry,
+						modelRuntime: runtime.modelRegistry.modelRuntime,
 						thinkingLevel: runtime.thinkingLevel,
 						tools,
 						resourceLoader,

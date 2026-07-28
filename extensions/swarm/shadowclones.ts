@@ -4,6 +4,8 @@ import {
 	getAgentDir,
 	getMarkdownTheme,
 	isToolCallEventType,
+	ModelRegistry,
+	ModelRuntime,
 	SessionManager,
 	truncateHead,
 	truncateTail,
@@ -26,7 +28,6 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import {
 	createCloneAuthStorage,
-	createCloneModelRegistry,
 	createSubagentLoader,
 	createThrottledEmitter,
 	formatDisplayItem,
@@ -2504,12 +2505,20 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 		// but its pins are isolated, so a summon-time `account` override or a later
 		// shadowclone_account switch never touches the lead or sibling clones.
 		const cloneAuth = createCloneAuthStorage(ctx.modelRegistry.authStorage);
-		const cloneRegistry = createCloneModelRegistry(ctx.modelRegistry, cloneAuth);
+		// The clone gets its own model runtime over the pinned credential view, so
+		// auth resolution (and OAuth refresh via the store's modify()) stays isolated.
+		const cloneRuntime = await ModelRuntime.create({ credentials: cloneAuth });
+		const cloneRegistry = new ModelRegistry(cloneRuntime);
 		if (spec.account) {
 			if (!currentCloneModel) {
 				throw new Error(`Clone @${name}: account "${spec.account}" requires a resolved model provider.`);
 			}
-			await pinCloneAccount(cloneAuth, currentCloneModel.provider, spec.account);
+			await pinCloneAccount(
+				cloneAuth,
+				currentCloneModel.provider,
+				spec.account,
+				cloneRegistry.getProviderOAuth(currentCloneModel.provider),
+			);
 		}
 		// Pin the attribution at summon: which model and which /acc account this clone
 		// starts under, so every surface (card, dashboard, status, log) can show it.
@@ -2521,7 +2530,7 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			cwd: cloneCwd,
 			agentDir: getAgentDir(),
 			model: currentCloneModel,
-			modelRegistry: cloneRegistry,
+			modelRuntime: cloneRuntime,
 			thinkingLevel,
 			tools: sessionTools,
 			customTools: [
@@ -3103,7 +3112,12 @@ export function registerShadowClones(pi: ExtensionAPI): void {
 			const clone = lookupClone(params.name);
 			const provider = clone.model?.provider;
 			if (!provider) throw new Error(`@${clone.name} has no resolved model, so there is no provider to switch the account for.`);
-			await pinCloneAccount(clone.cloneAuth, provider, params.account);
+			await pinCloneAccount(
+				clone.cloneAuth,
+				provider,
+				params.account,
+				clone.modelRegistry.getProviderOAuth(provider),
+			);
 			clone.account = resolveAccountLabel(clone.cloneAuth, provider) ?? params.account;
 			log(clone, "status", `status: account switched to ${clone.account} (${provider})`);
 			widgetEmitter.flush();

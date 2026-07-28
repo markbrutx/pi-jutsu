@@ -96,6 +96,11 @@ Imports resolve against the harness's own packages
 (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
 `@earendil-works/pi-tui`, `typebox`); no separate install step.
 
+Requires a `pif` fork build from after the v0.82.1 upstream sync: clones
+are created via `ModelRegistry.modelRuntime` and a per-clone
+`ModelRuntime.create` over an isolated credential view, which published pi
+releases do not expose yet (see the root README's Compatibility section).
+
 ## Configuration
 
 Persisted in `<agent-dir>/swarm-settings.json` (e.g.

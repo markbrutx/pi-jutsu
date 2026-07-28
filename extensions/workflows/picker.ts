@@ -18,7 +18,7 @@ import { AUTO_MODEL, type PhaseExecutor, type WorkflowDefinition } from "./defin
 /** Models offered in the routing picker besides "auto" and "lead". */
 const ROUTING_MODEL_SHORTLIST = [
 	"anthropic/claude-fable-5",
-	"anthropic/claude-opus-4-8",
+	"anthropic/claude-opus-5",
 	"openai-codex/gpt-5.6-sol",
 	"openai-codex/gpt-5.6-terra",
 ] as const;

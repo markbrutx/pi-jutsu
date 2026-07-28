@@ -24,7 +24,7 @@
  *       { "title": "Review", "model": "auto",
  *         "forEach": { "from": "Scan", "split": "lines", "max": 12,
  *           "title": "audit {{item}}", "prompt": "Audit {{item}} for missing auth checks." } },
- *       { "title": "Verify", "model": "anthropic/claude-opus-4-8",
+ *       { "title": "Verify", "model": "anthropic/claude-opus-5",
  *         "tasks": [{ "title": "synthesize", "prompt": "Cross-check and rank these findings:\n\n{{prev}}" }] }
  *     ]
  *   }

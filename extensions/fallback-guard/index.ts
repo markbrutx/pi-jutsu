@@ -2,7 +2,7 @@
  * fallback-guard — blocking choice on automatic rate-limit model fallback.
  *
  * When the primary model hits a rate/usage limit, pi silently switches to
- * retry.fallbackModels (e.g. fable-5 → opus-4-8) and continues. That can send
+ * retry.fallbackModels (e.g. fable-5 → opus-5) and continues. That can send
  * the conversation somewhere you did not want. This guard intercepts the
  * fallback and BLOCKS with a choice:
  *
