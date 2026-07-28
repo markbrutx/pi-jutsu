@@ -30,8 +30,13 @@ export default function (pi: ExtensionAPI) {
 	const activeFor = (model: ExtensionContext["model"]): boolean =>
 		settings.enabled && matchesOccamModel(settings, model);
 
+	// Persistent footer indicator: always shows occam's state, not only when
+	// injecting, so a glance answers "is it on, and does this model get it?".
 	const updateStatus = (ctx: ExtensionContext): void => {
-		ctx.ui.setStatus("occam", activeFor(ctx.model) ? "✂ occam" : undefined);
+		ctx.ui.setStatus(
+			"occam",
+			!settings.enabled ? "occam off" : activeFor(ctx.model) ? "✂ occam on" : "occam on · not this model",
+		);
 	};
 
 	pi.on("session_start", (_event, ctx) => {
