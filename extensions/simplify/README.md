@@ -123,3 +123,6 @@ or by adding it to the `extensions` array in your pi settings:
   helpers via relative paths; you do not have to enable swarm in settings).
 - Requires `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` as
   provided by the pi harness.
+- Requires a `pif` fork build from after the v0.82.1 upstream sync (review
+  subagents run on `ModelRegistry.modelRuntime`, not exposed by published
+  pi releases yet).

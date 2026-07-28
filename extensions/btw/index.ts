@@ -51,7 +51,7 @@ interface BtwModelSpec {
 
 const BTW_MODELS: BtwModelSpec[] = [
 	{ label: "fable-5", provider: "anthropic", id: "claude-fable-5" },
-	{ label: "opus-4-8", provider: "anthropic", id: "claude-opus-4-8" },
+	{ label: "opus-5", provider: "anthropic", id: "claude-opus-5" },
 	{ label: "sol", provider: "openai-codex", id: "gpt-5.6-sol" },
 	{ label: "terra", provider: "openai-codex", id: "gpt-5.6-terra" },
 ];

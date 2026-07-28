@@ -87,7 +87,7 @@ const COUNCIL_PICKER_TIMEOUT_MS = 120_000;
 /** Models offered in the council picker, besides "lead" (the current model). */
 const COUNCIL_MODEL_SHORTLIST = [
 	"anthropic/claude-fable-5",
-	"anthropic/claude-opus-4-8",
+	"anthropic/claude-opus-5",
 	"openai-codex/gpt-5.6-sol",
 	"openai-codex/gpt-5.6-terra",
 ] as const;
@@ -740,7 +740,7 @@ async function runReviewAgent(options: RunReviewAgentOptions): Promise<ReviewAge
 			cwd: ctx.cwd,
 			agentDir: getAgentDir(),
 			model: spec.model ?? ctx.model,
-			modelRegistry: ctx.modelRegistry,
+			modelRuntime: ctx.modelRegistry.modelRuntime,
 			thinkingLevel,
 			tools: [...REVIEW_TOOL_NAMES],
 			resourceLoader,

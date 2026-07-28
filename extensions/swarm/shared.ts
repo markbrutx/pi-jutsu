@@ -2,23 +2,24 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+	type AuthStorage,
 	DefaultResourceLoader,
 	getAgentDir,
 	type AgentSessionEvent,
-	type AuthCredential,
-	type AuthStorage,
 	type ModelRegistry,
-	type OAuthCredential,
 	type ResourceLoader,
 } from "@earendil-works/pi-coding-agent";
-import { getOAuthProvider, type OAuthProviderId } from "@earendil-works/pi-ai/oauth";
 import {
 	getSupportedThinkingLevels,
 	type Api,
 	type AssistantMessage,
+	type Credential,
 	type Model,
 	type ModelThinkingLevel,
+	type OAuthAuth,
+	type OAuthCredential,
 } from "@earendil-works/pi-ai";
+import { occamSubagentRuleset } from "../lib/occam-ruleset.ts";
 
 export const STOP_REASON_ERROR = "error";
 export const STOP_REASON_ABORTED = "aborted";
@@ -66,6 +67,8 @@ export function resolveSpawnThinkingLevel(
  * - workers: register the lead's worker_run tool and /workers command (one-shot leaf subagents).
  * - clones: register the shadow clone tools (summon/send/wait/status/dispel).
  * - cloneWorkers: additionally let clones call worker_run (deepest, costliest tier; needs clones).
+ * - workflows: register the workflow_start tool (/flow background multi-phase runs). Off keeps
+ *   the tool, its schema, and its prompt guidelines entirely out of the model's context.
  *
  * Model policy is intentionally absent. A spawn may name any exact model from the
  * registry; otherwise it inherits its caller's model.
@@ -74,12 +77,14 @@ export interface SwarmSettings {
 	workers: boolean;
 	clones: boolean;
 	cloneWorkers: boolean;
+	workflows: boolean;
 }
 
 export const SWARM_SETTINGS_DEFAULTS: SwarmSettings = {
 	workers: false,
 	clones: false,
 	cloneWorkers: false,
+	workflows: false,
 };
 const SWARM_SETTINGS_FILE = "swarm-settings.json";
 
@@ -95,6 +100,7 @@ export function parseSwarmSettings(raw: unknown): SwarmSettings {
 		workers: obj.workers === true || obj.swarm === true,
 		clones: obj.clones === true,
 		cloneWorkers: obj.cloneWorkers === true || obj.cloneSwarm === true,
+		workflows: obj.workflows === true,
 	};
 }
 
@@ -147,7 +153,7 @@ export function formatModelSpec(model: { provider: string; id: string } | undefi
 
 interface AccountProviderEntry {
 	active?: string;
-	profiles?: Record<string, AuthCredential>;
+	profiles?: Record<string, Credential>;
 	meta?: Record<string, { uuid?: string }>;
 }
 
@@ -168,13 +174,13 @@ function loadAccountCatalog(): Record<string, AccountProviderEntry> | undefined 
 	}
 }
 
-function credentialField(cred: AuthCredential, key: string): string | undefined {
+function credentialField(cred: Credential, key: string): string | undefined {
 	const value = (cred as unknown as Record<string, unknown>)[key];
 	return typeof value === "string" && value ? value : undefined;
 }
 
 /** Durable per-account secret: refresh token for OAuth, the key for API keys. */
-function credentialSecret(cred: AuthCredential): string | undefined {
+function credentialSecret(cred: Credential): string | undefined {
 	return cred.type === "oauth" ? credentialField(cred, "refresh") : credentialField(cred, "key");
 }
 
@@ -182,7 +188,7 @@ function credentialSecret(cred: AuthCredential): string | undefined {
  * Catalog profile holding the same account as `cred`: stable account uuid first
  * (refresh tokens rotate), then the raw secret. Matches the pi-auth-profiles logic.
  */
-function findCatalogProfile(entry: AccountProviderEntry, cred: AuthCredential): string | undefined {
+function findCatalogProfile(entry: AccountProviderEntry, cred: Credential): string | undefined {
 	if (!entry.profiles) return undefined;
 	const id = credentialField(cred, "accountId");
 	const secret = credentialSecret(cred);
@@ -194,7 +200,7 @@ function findCatalogProfile(entry: AccountProviderEntry, cred: AuthCredential): 
 }
 
 /** True when both credentials belong to the same account (uuid, else exact secret). */
-function sameAccount(a: AuthCredential, b: AuthCredential): boolean {
+function sameAccount(a: Credential, b: Credential): boolean {
 	const aId = credentialField(a, "accountId");
 	const bId = credentialField(b, "accountId");
 	if (aId && bId) return aId === bId;
@@ -204,7 +210,7 @@ function sameAccount(a: AuthCredential, b: AuthCredential): boolean {
 
 /** The auth surface account resolution needs; structural so tests can stub it. */
 export interface LiveAuthSource {
-	get(provider: string): AuthCredential | undefined;
+	get(provider: string): Credential | undefined;
 }
 
 /**
@@ -231,7 +237,7 @@ export function listAccountProfiles(provider: string): string[] {
 }
 
 /** Credential of a saved /acc profile; throws with the available names when missing. */
-export function getAccountCredential(provider: string, profile: string): AuthCredential {
+export function getAccountCredential(provider: string, profile: string): Credential {
 	const cred = loadAccountCatalog()?.[provider]?.profiles?.[profile];
 	if (!cred) {
 		const available = listAccountProfiles(provider);
@@ -260,125 +266,93 @@ function persistCatalogRotation(provider: string, previous: OAuthCredential, ref
 }
 
 /**
- * Refresh a clone-pinned OAuth credential without going through the shared
- * auth.json refresh path (whose credential may belong to another account):
- * adopt a fresher snapshot of the same account from the /acc catalog first
- * (another session or clone may have rotated the token already), otherwise
- * refresh on this credential's own chain and persist the rotation into the
- * catalog. A lost refresh-rotation race is recovered from the winner's catalog
- * write. When `writeBack` is given (the lead's storage) and its live credential
- * is the SAME account, the rotation is also written through it, healing the
- * lead's copy for setups without an /acc catalog.
+ * onRotated handler for a pinned clone credential: persist OAuth rotations into
+ * the /acc catalog (so other sessions can adopt them), and — when `writeBack`
+ * is given (the lead's storage) and its live credential is the SAME account —
+ * also heal the lead's copy for setups without an /acc catalog. The provider
+ * OAuth refresh itself now runs inside AuthStorage.modify(), driven by the
+ * model runtime; this callback only persists the result.
  */
-async function refreshCloneAccountCredential(
+function cloneRotationPersist(
 	provider: string,
-	expired: OAuthCredential,
+	pinned: Credential,
 	writeBack?: AuthStorage,
-): Promise<OAuthCredential> {
-	const adopt = (): OAuthCredential | undefined => {
-		const entry = loadAccountCatalog()?.[provider];
-		const name = entry ? findCatalogProfile(entry, expired) : undefined;
-		const cred = name ? entry?.profiles?.[name] : undefined;
-		return cred?.type === "oauth" && Date.now() < cred.expires && cred.expires > expired.expires ? cred : undefined;
-	};
-	const adopted = adopt();
-	if (adopted) return adopted;
-	const oauthProvider = getOAuthProvider(provider as OAuthProviderId);
-	if (!oauthProvider) throw new Error(`No OAuth provider registered for "${provider}".`);
-	try {
-		const refreshed: OAuthCredential = { type: "oauth", ...(await oauthProvider.refreshToken(expired)) };
-		const accountId = credentialField(expired, "accountId");
-		if (accountId && !credentialField(refreshed, "accountId")) {
-			(refreshed as unknown as Record<string, unknown>).accountId = accountId;
-		}
-		persistCatalogRotation(provider, expired, refreshed);
-		if (writeBack) {
-			try {
-				const leadLive = writeBack.get(provider);
-				if (leadLive && sameAccount(leadLive, expired)) writeBack.set(provider, refreshed);
-			} catch {
-				// auth.json write-back is a bonus; the catalog (or the pin) still has the rotation.
+): (rotated: Credential) => void {
+	let current = pinned;
+	return (rotated) => {
+		if (rotated.type !== "oauth") return;
+		if (current.type === "oauth") persistCatalogRotation(provider, current, rotated);
+		current = rotated;
+		if (!writeBack) return;
+		try {
+			const leadLive = writeBack.get(provider);
+			if (leadLive && sameAccount(leadLive, rotated)) {
+				void writeBack.modify(provider, async () => rotated).catch(() => undefined);
 			}
+		} catch {
+			// auth.json write-back is a bonus; the catalog (or the pin) still has the rotation.
 		}
-		return refreshed;
-	} catch (error) {
-		// Refresh-token rotation race: another session/clone on the same account may
-		// have rotated first; it persists the fresh credential to the catalog right
-		// after refreshing, so retry briefly before giving up.
-		for (let attempt = 0; attempt < 5; attempt++) {
-			await new Promise((resolve) => setTimeout(resolve, 1_000));
-			const recovered = adopt();
-			if (recovered) return recovered;
-		}
-		throw error;
-	}
+	};
 }
 
 /**
  * Per-clone credential view over the lead's AuthStorage. Session pins live in
  * clone-local maps (shadowed through a proxy: the class keeps them in plain
  * instance fields, and methods run with `this` = proxy), so pinning an account
- * here can never leak into the lead or sibling clones, while auth.json data,
- * file locking, and OAuth plumbing still delegate to the shared storage. The
- * lead's live account per provider is inherited as the initial pin, with
- * catalog-aware refresh so token rotations flow through the /acc catalog (and
- * back into auth.json when it still holds the same account) instead of being lost.
+ * here can never leak into the lead or sibling clones, while auth.json data
+ * and file locking still delegate to the shared storage. The lead's live
+ * account per provider is inherited as the initial pin; rotations flow through
+ * the /acc catalog (and back into auth.json when it still holds the same
+ * account) via the pin's onRotated callback.
  */
 export function createCloneAuthStorage(base: AuthStorage): AuthStorage {
 	const sessionOverrides = new Map<string, unknown>();
-	const sessionRefreshes = new Map<string, unknown>();
+	const sessionModifyQueues = new Map<string, unknown>();
 	const storage = new Proxy(base, {
 		get(target, prop) {
 			if (prop === "sessionOverrides") return sessionOverrides;
-			if (prop === "sessionRefreshes") return sessionRefreshes;
+			if (prop === "sessionModifyQueues") return sessionModifyQueues;
 			return Reflect.get(target, prop);
 		},
 	});
-	for (const provider of base.list()) {
+	for (const provider of base.providers()) {
 		const cred = base.get(provider);
 		if (!cred) continue;
-		storage.setSessionCredential(
-			provider,
-			cred,
-			cred.type === "oauth"
-				? { refresh: (expired) => refreshCloneAccountCredential(provider, expired, base) }
-				: undefined,
-		);
+		storage.setSessionCredential(provider, cred, { onRotated: cloneRotationPersist(provider, cred, base) });
 	}
 	return storage;
-}
-
-/** Registry view whose auth resolves through the clone's own storage; everything else delegates to the lead's registry. */
-export function createCloneModelRegistry(base: ModelRegistry, authStorage: AuthStorage): ModelRegistry {
-	return new Proxy(base, {
-		get(target, prop) {
-			if (prop === "authStorage") return authStorage;
-			return Reflect.get(target, prop);
-		},
-	});
 }
 
 /**
  * Pin a saved /acc profile as the clone's account for `provider`. Expired OAuth
  * profiles are refreshed and verified FIRST (persisting the rotation), so a dead
  * profile fails the switch loudly instead of breaking the clone mid-task.
+ * `oauth` is the provider's OAuth flow (registry.getProviderOAuth(provider)).
  */
-export async function pinCloneAccount(auth: AuthStorage, provider: string, profile: string): Promise<void> {
+export async function pinCloneAccount(
+	auth: AuthStorage,
+	provider: string,
+	profile: string,
+	oauth?: OAuthAuth,
+): Promise<void> {
 	let cred = getAccountCredential(provider, profile);
 	if (cred.type === "oauth" && Date.now() >= cred.expires) {
 		try {
-			cred = await refreshCloneAccountCredential(provider, cred);
+			if (!oauth) throw new Error(`No OAuth flow available for "${provider}".`);
+			const refreshed = await oauth.refresh(cred);
+			const accountId = credentialField(cred, "accountId");
+			if (accountId && !credentialField(refreshed, "accountId")) {
+				(refreshed as unknown as Record<string, unknown>).accountId = accountId;
+			}
+			persistCatalogRotation(provider, cred, refreshed);
+			cred = refreshed;
 		} catch (error) {
 			throw new Error(
 				`/acc profile "${profile}" (${provider}) failed to refresh: ${error instanceof Error ? error.message : String(error)} The saved token looks dead; re-add the account with /acc new ${profile}.`,
 			);
 		}
 	}
-	auth.setSessionCredential(
-		provider,
-		cred,
-		cred.type === "oauth" ? { refresh: (expired) => refreshCloneAccountCredential(provider, expired) } : undefined,
-	);
+	auth.setSessionCredential(provider, cred, { onRotated: cloneRotationPersist(provider, cred) });
 }
 
 const RATE_LIMIT_ERROR_PATTERN = /\b429\b|rate.?limit|too.?many.?requests|usage limit/i;
@@ -453,12 +427,18 @@ export function createLinkedAbortControllers(count: number, parent?: AbortSignal
 	};
 }
 
-/** Resource loader for isolated subagent sessions (swarm tasks and shadow clones). */
+/**
+ * Resource loader for isolated subagent sessions (swarm tasks and shadow
+ * clones). Appends the occam minimal-code ruleset when enabled — subagents
+ * never load extensions, so this loader is the one choke point all three
+ * spawn paths (worker_run, clones, workflow phases) share.
+ */
 export async function createSubagentLoader(cwd: string, systemPrompt: string): Promise<ResourceLoader> {
+	const occamRuleset = occamSubagentRuleset();
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: getAgentDir(),
-		appendSystemPrompt: [systemPrompt],
+		appendSystemPrompt: occamRuleset ? [systemPrompt, occamRuleset] : [systemPrompt],
 		noExtensions: true,
 		noPromptTemplates: true,
 		noThemes: true,

@@ -11,7 +11,7 @@ Two kinds of subagents:
   back automatically, ask the lead questions when blocked, accept steering
   mid-run, and return distilled "memories" when dispelled.
 - **Workers** — one-shot leaf subagents (`worker_run`): fire-and-forget
-  parallel fan-out of 1-10 independent subtasks, each in a fresh isolated
+  parallel fan-out of 1-64 independent subtasks, each in a fresh isolated
   session with a final report. Workers cannot be steered and cannot spawn
   further agents.
 
@@ -23,13 +23,13 @@ Registered on the lead agent (gated by settings):
 
 | Tool | Purpose |
 | --- | --- |
-| `shadowclone_summon` | Summon 1-8 clones in one call. Per clone: task, optional name, `keep` (stay alive for follow-ups), persona, git worktree, model, `account` (saved /acc auth profile). Returns immediately. |
+| `shadowclone_summon` | Summon clones in one call (generous safety ceiling of 64; the model scales the batch to the task). Per clone: task, optional name, `keep` (stay alive for follow-ups), persona, git worktree, model, `account` (saved /acc auth profile). Returns immediately. |
 | `shadowclone_send` | Send instructions/answers to a live clone. Busy clones get a steering interrupt; idle ones start working; paused ones revive. |
 | `shadowclone_status` | Status, last activity, touched files, and recent actions of live clones (also lists clones of other pi sessions on the machine). |
 | `shadowclone_dispel` | Dispel a clone (or `all`), aborting in-progress work and returning its memories. |
 | `shadowclone_pause` | Temporarily pause a clone (or `all`): in-flight work is aborted, the session and context stay intact and cost nothing while paused. |
 | `shadowclone_account` | Switch a live clone to another saved /acc auth profile — per clone: the lead and sibling clones keep their own accounts. Auto-resumes a paused clone. |
-| `worker_run` | Run 1-10 independent subtasks in parallel as one-shot workers. Optional tool restriction and per-run model. |
+| `worker_run` | Run 1-64 independent subtasks in parallel as one-shot workers. Optional tool restriction and per-run model. The cap is a runaway-safety ceiling, not a target. |
 
 Per-clone auth is isolated: each clone gets its own credential view over the
 lead's auth storage, so `/acc` switches on the lead never drift a running
@@ -49,7 +49,7 @@ Clones themselves get the coding toolset plus:
 ## Commands and keys
 
 - `/agents-settings` — settings menu (TUI): toggle clones, workers,
-  clone-workers, model tiers.
+  clone-workers, workflows, model tiers.
 - `/workers <request>` — ask the agent to decompose the request and run it
   via `worker_run`.
 - `/shadowclones` — open the clone dashboard.
@@ -96,6 +96,11 @@ Imports resolve against the harness's own packages
 (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
 `@earendil-works/pi-tui`, `typebox`); no separate install step.
 
+Requires a `pif` fork build from after the v0.82.1 upstream sync: clones
+are created via `ModelRegistry.modelRuntime` and a per-clone
+`ModelRuntime.create` over an isolated credential view, which published pi
+releases do not expose yet (see the root README's Compatibility section).
+
 ## Configuration
 
 Persisted in `<agent-dir>/swarm-settings.json` (e.g.
@@ -107,6 +112,7 @@ read at extension load, so changes apply on the next session.
   "workers": false,
   "clones": false,
   "cloneWorkers": false,
+  "workflows": false,
   "modelTiers": false,
   "cloneModel": "",
   "workerModel": ""
@@ -117,6 +123,10 @@ read at extension load, so changes apply on the next session.
 - `clones` — register the `shadowclone_*` tools, dashboard, and widget.
 - `cloneWorkers` — let clones call `worker_run` too (deepest, costliest
   tier; requires `clones`).
+- `workflows` — let the lead launch background multi-phase workflows
+  (`workflow_start` tool and `/flow`, provided by the
+  [workflows](../workflows/) extension). Off keeps the tool, its schema,
+  and its prompt guidelines entirely out of the model's context.
 - `modelTiers` — route clones to an "architect" model (`cloneModel`) and
   workers to a cheaper "executor" model (`workerModel`). Specs are
   `"provider/model-id"`. Empty specs (the default) and unknown or
@@ -126,8 +136,10 @@ read at extension load, so changes apply on the next session.
 Per spawn, the lead can also pass `model` to any clone or worker run: a
 `"provider/model-id"` spec or the tier aliases `"architect"` / `"executor"`.
 
-Limits: 8 clones per session, 24 across all pi sessions on the machine
-(tracked via a registry in the temp dir).
+Limits are generous runaway-safety ceilings, not targets: 64 clones per
+session (128 for workflow-owned clones, whose phases already bound their
+width), 256 across all pi sessions on the machine (tracked via a registry
+in the temp dir).
 
 ## How it works
 
@@ -171,3 +183,11 @@ consolidated report prompt. Every run is also published to a shared
 in-process registry, which is what lets the dashboard show live and recently
 finished worker runs — including ones started by clones — next to the clones
 themselves.
+
+**Clone service.** `clone-service.ts` publishes a small process-global
+service interface over the clone machinery, so sibling extensions (the
+[workflows](../workflows/) extension) can run tasks on real shadow clones —
+steerable, dashboard-visible, able to ask the lead questions — without
+importing the swarm internals. Workflow runs also publish their phase plan
+into the shared registry, so the dashboard renders a `/flow` run as one row
+per phase with live per-phase progress, expandable to the individual agents.
