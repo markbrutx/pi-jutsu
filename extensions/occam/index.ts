@@ -32,9 +32,11 @@ export default function (pi: ExtensionAPI) {
 
 	// Persistent footer indicator: always shows occam's state, not only when
 	// injecting, so a glance answers "is it on, and does this model get it?".
+	// The "right:" key prefix asks the custom footer to right-align it directly
+	// under the model block; stock footers render it as a normal status line.
 	const updateStatus = (ctx: ExtensionContext): void => {
 		ctx.ui.setStatus(
-			"occam",
+			"right:occam",
 			!settings.enabled ? "occam off" : activeFor(ctx.model) ? "✂ occam on" : "occam on · not this model",
 		);
 	};
@@ -59,8 +61,9 @@ export default function (pi: ExtensionAPI) {
 			const arg = args?.trim().toLowerCase() ?? "";
 			if (arg === "status") {
 				const modelSpec = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none";
+				const modelsDesc = settings.models.length === 0 ? "all" : settings.models.join(", ");
 				ctx.ui.notify(
-					`occam: ${settings.enabled ? "on" : "off"} | models: ${settings.models.join(", ")} | ${modelSpec} ${
+					`occam: ${settings.enabled ? "on" : "off"} | models: ${modelsDesc} | ${modelSpec} ${
 						activeFor(ctx.model) ? "matches (injecting)" : "does not match"
 					}`,
 					"info",
@@ -76,7 +79,7 @@ export default function (pi: ExtensionAPI) {
 			updateStatus(ctx);
 			ctx.ui.notify(
 				settings.enabled
-					? `occam on — injects for models matching: ${settings.models.join(", ")} (and all subagents)`
+					? `occam on — injects for ${settings.models.length === 0 ? "all models" : `models matching: ${settings.models.join(", ")}`} (and all subagents)`
 					: "occam off",
 				"info",
 			);

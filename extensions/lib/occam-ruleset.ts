@@ -27,7 +27,7 @@ export interface OccamSettings {
 
 export const OCCAM_DEFAULTS: OccamSettings = {
 	enabled: true,
-	models: ["gpt-5.6-sol", "claude-opus"],
+	models: [],
 };
 
 const SETTINGS_FILE = "occam-settings.json";
@@ -62,6 +62,7 @@ export function matchesOccamModel(
 	model: { provider: string; id: string } | undefined,
 ): boolean {
 	if (!model) return false;
+	if (settings.models.length === 0) return true;
 	const spec = `${model.provider}/${model.id}`.toLowerCase();
 	return settings.models.some((pattern) => spec.includes(pattern.toLowerCase()));
 }

@@ -18,11 +18,13 @@ lessons from that test shape this extension:
 
 ## What it does
 
-- **Lead session** — injects the ruleset on every turn where the active model
-  matches the configured patterns (default: `gpt-5.6-sol`, `claude-opus`).
-  Because the gate is re-evaluated per turn, switching models with `/model`
-  transparently enables or disables it. An `✂ occam` status indicator shows
-  when injection is active.
+- **Lead session** — injects the ruleset on every turn. By default ALL models
+  get it; optional `models` patterns narrow it (useful if a weak/cheap model
+  joins the fleet and minimalism pressure gets risky). Because the gate is
+  re-evaluated per turn, switching models with `/model` transparently follows.
+  A persistent footer indicator shows the state: `✂ occam on`,
+  `occam on · not this model`, or `occam off` (right-aligned under the model
+  block with the pif custom footer, a normal status line otherwise).
 - **Swarm subagents** — when the [swarm](../swarm/) extension is loaded, all
   spawned subagents (workers, clones, workflow phases) get the ruleset
   whenever occam is enabled, regardless of model: they do the bulk of
@@ -50,13 +52,14 @@ Persisted in `<agent-dir>/occam-settings.json` (e.g.
 ```json
 {
   "enabled": true,
-  "models": ["gpt-5.6-sol", "claude-opus"]
+  "models": []
 }
 ```
 
 `models` are case-insensitive substrings matched against
-`"provider/model-id"` for the lead session only; subagents get the ruleset
-whenever `enabled` is true.
+`"provider/model-id"` for the lead session only — an empty list means all
+models (the default). Example narrowing: `["gpt-5.6-sol", "claude-opus"]`.
+Subagents get the ruleset whenever `enabled` is true.
 
 ## Install
 
