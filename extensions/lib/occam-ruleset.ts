@@ -85,7 +85,9 @@ While writing:
 - Name an intermediate only when the name carries meaning; otherwise inline it.
 - When deleting code solves the task as well as adding code, delete.
 
-Never minimize away: input validation, error handling, security checks, accessibility, or anything explicitly requested. Minimalism applies to structure, not correctness or safety.`;
+Never minimize away: input validation, error handling, security checks, accessibility, or anything explicitly requested. Minimalism applies to structure, not correctness or safety.
+
+Before calling it done, walk the primary flows end to end — including the SECOND cycle of anything cyclic (restart, resubmit, reconnect, reopen): state left over from the first pass breaks second passes far more often than first ones.`;
 
 /**
  * Ruleset for spawned subagents (workers, clones, workflow phases), model-
